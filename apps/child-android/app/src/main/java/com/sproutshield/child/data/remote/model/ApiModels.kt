@@ -129,6 +129,7 @@ data class MlSettingsDto(
     @SerializedName("screen_text_analysis_enabled") val screenTextAnalysisEnabled: Boolean? = null,
     @SerializedName("scan_mode") val scanMode: String? = null,
     @SerializedName("scan_packages") val scanPackages: List<String>? = null,
+    @SerializedName("excluded_packages") val excludedPackages: List<String>? = null,
     @SerializedName("scan_interval_seconds") val scanIntervalSeconds: Int? = null,
     @SerializedName("max_text_length") val maxTextLength: Int? = null,
     @SerializedName("pause_on_low_battery") val pauseOnLowBattery: Boolean? = null,

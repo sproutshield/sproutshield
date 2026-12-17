@@ -45,9 +45,12 @@ public sealed class Policy
         if (!MlSettings.ScreenTextAnalysisEnabled)
             return false;
 
+        if (MlSettings.ExcludedPackages.Any(excluded => Enforcement.AppTargetMatcher.Matches(excluded, sourceName)))
+            return false;
+
         return MlSettings.ScanMode.ToLowerInvariant() switch
         {
-            "selected" => MlSettings.ScanPackages.Contains(sourceName, StringComparer.OrdinalIgnoreCase),
+            "selected" => MlSettings.ScanPackages.Any(pkg => Enforcement.AppTargetMatcher.Matches(pkg, sourceName)),
             _ => true
         };
     }

@@ -86,6 +86,7 @@ class MlSettings(BaseModel):
     screen_text_analysis_enabled: bool = True
     scan_mode: str = "all"
     scan_packages: list[str] = []
+    excluded_packages: list[str] = Field(default_factory=list)
     scan_interval_seconds: int = 5
     max_text_length: int = 2000
     pause_on_low_battery: bool = True
@@ -101,6 +102,24 @@ class MlSettings(BaseModel):
     llm_cooldown_seconds: int = Field(30, ge=5, le=300)
     auto_update_mode: Literal["all", "required_only", "off"] = "all"
     ml_model: Literal["standard", "keeper_v1"] = "keeper_v1"
+
+    @field_validator("excluded_packages", "scan_packages", mode="before")
+    @classmethod
+    def normalize_package_list(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in value:
+            cleaned = str(item).strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(cleaned)
+        return result
 
     @field_validator("category_settings", mode="before")
     @classmethod

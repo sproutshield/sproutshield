@@ -532,6 +532,7 @@ export interface MlSettings {
   screen_text_analysis_enabled: boolean;
   scan_mode: string;
   scan_packages: string[];
+  excluded_packages?: string[];
   scan_interval_seconds: number;
   max_text_length: number;
   pause_on_low_battery: boolean;

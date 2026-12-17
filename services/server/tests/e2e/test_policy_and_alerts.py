@@ -496,3 +496,45 @@ def test_any_authenticated_device_contact_updates_last_check_in(client, db_sessi
     _assert_updated(device_a_id)
 
 
+def test_ml_settings_excluded_packages_persists_and_normalizes(client):
+    parent_headers = _auth_header(client)
+    family_id = _create_family(client, parent_headers)
+    pair, key = _pair_device(client, parent_headers, family_id)
+    device_id = pair["device_id"]
+    policy_path = f"/api/v1/devices/{device_id}/policy"
+
+    # Default policy has empty excluded_packages
+    initial = client.get(
+        policy_path,
+        headers=key.auth_headers("GET", policy_path, pair["access_token"]),
+    )
+    assert initial.status_code == 200
+    assert initial.json()["ml_settings"]["excluded_packages"] == []
+
+    # Update with whitespace, blanks, and case-insensitive duplicates
+    put_res = client.put(
+        policy_path,
+        json={
+            "version": 2,
+            "ml_settings": {
+                "excluded_packages": ["  helix ", "Code", "HELIX", "", "   ", "com.android.chrome"],
+            },
+        },
+        headers=parent_headers,
+    )
+    assert put_res.status_code == 200
+
+    # Device GET returns normalized excluded_packages
+    fetched = client.get(
+        policy_path,
+        headers=key.auth_headers("GET", policy_path, pair["access_token"]),
+    )
+    assert fetched.status_code == 200
+    assert fetched.json()["ml_settings"]["excluded_packages"] == [
+        "helix",
+        "Code",
+        "com.android.chrome",
+    ]
+
+
+

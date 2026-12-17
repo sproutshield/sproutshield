@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -7,14 +8,17 @@ namespace SproutShield.ChildWindows.Core.ML;
 
 /// <summary>
 /// UI Automation-based screen text capture for Windows.
-/// Walks the active foreground window (with bounded depth/node limits) so visible
+/// Walks the active foreground window (with bounded depth/node/time limits) so visible
 /// chat transcripts and page text are captured, not just the focused input control.
 /// </summary>
 public sealed class UiAutomationTextSource : IScreenTextSource
 {
-    private const int MaxTreeDepth = 35;
-    private const int MaxVisitedElements = 600;
+    private const int MaxTreeDepth = 20;
+    private const int MaxVisitedElements = 250;
     private const int MaxBackgroundWindows = 3;
+    private const int MaxWindowScanMs = 250;
+    private const int SlowProcessThresholdMs = 350;
+    private static readonly TimeSpan SlowProcessBackoff = TimeSpan.FromSeconds(60);
     private const int MinWindowWidth = 150;
     private const int MinWindowHeight = 100;
 
@@ -97,6 +101,36 @@ public sealed class UiAutomationTextSource : IScreenTextSource
     private volatile IReadOnlyCollection<string> _extraBackgroundSources = Array.Empty<string>();
     private volatile Func<string, bool>? _sourceFilter;
     private volatile string? _excludedHost;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _slowProcessBackoffUntil = new(StringComparer.OrdinalIgnoreCase);
+
+    internal bool IsProcessInBackoff(string processName, DateTimeOffset? utcNow = null)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+            return false;
+
+        var now = utcNow ?? DateTimeOffset.UtcNow;
+        if (_slowProcessBackoffUntil.TryGetValue(processName, out var until))
+        {
+            if (now < until)
+                return true;
+
+            _slowProcessBackoffUntil.TryRemove(processName, out _);
+        }
+
+        return false;
+    }
+
+    internal void RecordScanDuration(string processName, TimeSpan elapsed, DateTimeOffset? utcNow = null)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+            return;
+
+        if (elapsed.TotalMilliseconds >= SlowProcessThresholdMs)
+        {
+            var now = utcNow ?? DateTimeOffset.UtcNow;
+            _slowProcessBackoffUntil[processName] = now + SlowProcessBackoff;
+        }
+    }
 
     public int MaxTextLength
     {
@@ -228,12 +262,14 @@ public sealed class UiAutomationTextSource : IScreenTextSource
         return false;
     }
 
-    private static TextSnapshot? CaptureForegroundInternal(
+    private TextSnapshot? CaptureForegroundInternal(
         int maxLength,
         Func<string, bool>? sourceFilter,
         string? excludedHost,
         CancellationToken cancellationToken)
     {
+        string? processName = null;
+        Stopwatch? sw = null;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -246,6 +282,7 @@ public sealed class UiAutomationTextSource : IScreenTextSource
                 {
                     var fgName = ResolveProcessName((int)fgPid);
                     if (string.Equals(fgName, "SproutShield.ChildWindows.Tray", StringComparison.OrdinalIgnoreCase) ||
+                        IsProcessInBackoff(fgName) ||
                         (sourceFilter is not null && !sourceFilter(fgName)))
                     {
                         return null;
@@ -257,18 +294,21 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             if (root is null)
                 return null;
 
-            var processName = ResolveProcessName(processId);
+            processName = ResolveProcessName(processId);
             if (string.Equals(processName, "SproutShield.ChildWindows.Tray", StringComparison.OrdinalIgnoreCase) ||
+                IsProcessInBackoff(processName) ||
                 (sourceFilter is not null && !sourceFilter(processName)))
             {
                 return null;
             }
 
+            sw = Stopwatch.StartNew();
+
             var windowTitle = TryGetWindowTitle(root);
             if (IsSproutShieldPortalWindow(processName, windowTitle, excludedHost: excludedHost))
                 return null;
 
-            var domain = BrowserProcesses.Contains(processName) ? ExtractBrowserDomain(root) : null;
+            var domain = BrowserProcesses.Contains(processName) ? ExtractBrowserDomain(root, sw) : null;
             if (IsSproutShieldPortalWindow(processName, windowTitle, domain, excludedHost))
                 return null;
 
@@ -276,17 +316,25 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             var seenLines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var visited = 0;
 
-            CollectWindowText(root, sb, seenLines, maxLength, ref visited, cancellationToken);
+            CollectWindowText(root, sb, seenLines, maxLength, ref visited, sw, cancellationToken);
 
             // Ensure the focused element (e.g., an active chat compose box) is also captured
             // even if the foreground window hit the depth or element cap before reaching it.
-            if (sb.Length < maxLength && !cancellationToken.IsCancellationRequested)
+            if (sb.Length < maxLength && sw.ElapsedMilliseconds < MaxWindowScanMs && !cancellationToken.IsCancellationRequested)
             {
                 try
                 {
-                    var focused = AutomationElement.FocusedElement;
-                    if (focused is not null && focused.Current.ProcessId == processId)
-                        ExtractElementText(focused, sb, seenLines, maxLength);
+                    var cacheRequest = BuildElementCacheRequest();
+                    AutomationElement? focused;
+                    using (cacheRequest.Activate())
+                    {
+                        focused = AutomationElement.FocusedElement;
+                    }
+                    if (focused is not null && focused.Current.ProcessId == processId && !focused.Cached.IsPassword)
+                    {
+                        var focusedControlType = focused.Cached.ControlType;
+                        ExtractElementText(focused, focusedControlType, hasChildren: false, sb, seenLines, maxLength);
+                    }
                 }
                 catch
                 {
@@ -313,15 +361,21 @@ public sealed class UiAutomationTextSource : IScreenTextSource
         {
             return null;
         }
+        finally
+        {
+            if (sw is not null && !string.IsNullOrEmpty(processName))
+                RecordScanDuration(processName, sw.Elapsed);
+        }
     }
 
-    private static TextSnapshot? CaptureWindowByHandle(
+    private TextSnapshot? CaptureWindowByHandle(
         IntPtr hwnd,
         string processName,
         int maxLength,
         string? excludedHost,
         CancellationToken cancellationToken)
     {
+        var sw = Stopwatch.StartNew();
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -333,7 +387,7 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             if (IsSproutShieldPortalWindow(processName, windowTitle, excludedHost: excludedHost))
                 return null;
 
-            var domain = BrowserProcesses.Contains(processName) ? ExtractBrowserDomain(root) : null;
+            var domain = BrowserProcesses.Contains(processName) ? ExtractBrowserDomain(root, sw) : null;
             if (IsSproutShieldPortalWindow(processName, windowTitle, domain, excludedHost))
                 return null;
 
@@ -341,7 +395,7 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             var seenLines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var visited = 0;
 
-            CollectWindowText(root, sb, seenLines, maxLength, ref visited, cancellationToken);
+            CollectWindowText(root, sb, seenLines, maxLength, ref visited, sw, cancellationToken);
 
             var text = sb.ToString().Trim();
             if (string.IsNullOrWhiteSpace(text))
@@ -358,14 +412,18 @@ public sealed class UiAutomationTextSource : IScreenTextSource
         {
             return null;
         }
+        finally
+        {
+            RecordScanDuration(processName, sw.Elapsed);
+        }
     }
 
-    private static string? ExtractBrowserDomain(AutomationElement root)
+    private static string? ExtractBrowserDomain(AutomationElement root, Stopwatch sw)
     {
         try
         {
             var visited = 0;
-            return FindAddressBarDomain(root, depth: 0, ref visited);
+            return FindAddressBarDomain(root, depth: 0, ref visited, sw);
         }
         catch
         {
@@ -375,9 +433,9 @@ public sealed class UiAutomationTextSource : IScreenTextSource
         return null;
     }
 
-    private static string? FindAddressBarDomain(AutomationElement element, int depth, ref int visited)
+    private static string? FindAddressBarDomain(AutomationElement element, int depth, ref int visited, Stopwatch sw)
     {
-        if (depth > 6 || visited >= 80)
+        if (depth > 6 || visited >= 80 || sw.ElapsedMilliseconds >= MaxWindowScanMs)
             return null;
 
         visited++;
@@ -421,9 +479,9 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             return null;
         }
 
-        while (child is not null && visited < 80)
+        while (child is not null && visited < 80 && sw.ElapsedMilliseconds < MaxWindowScanMs)
         {
-            var domain = FindAddressBarDomain(child, depth + 1, ref visited);
+            var domain = FindAddressBarDomain(child, depth + 1, ref visited, sw);
             if (domain is not null)
                 return domain;
             try
@@ -463,7 +521,7 @@ public sealed class UiAutomationTextSource : IScreenTextSource
         return host.Contains('.') && host.Length is >= 3 and <= 253 ? host : null;
     }
 
-    private static List<(IntPtr Hwnd, string ProcessName)> EnumerateVisibleBackgroundWindows(
+    private List<(IntPtr Hwnd, string ProcessName)> EnumerateVisibleBackgroundWindows(
         IntPtr foregroundHwnd,
         IReadOnlyCollection<string> extraSources,
         Func<string, bool>? sourceFilter,
@@ -500,6 +558,7 @@ public sealed class UiAutomationTextSource : IScreenTextSource
                 {
                     var processName = ResolveProcessName((int)pid);
                     if (ShouldScanBackgroundProcess(processName, extraSources) &&
+                        !IsProcessInBackoff(processName) &&
                         (sourceFilter is null || sourceFilter(processName)) &&
                         HasVisibleArea(rect, occluders) &&
                         seenProcesses.Add(processName))
@@ -673,43 +732,42 @@ public sealed class UiAutomationTextSource : IScreenTextSource
         }
     }
 
+    private static CacheRequest BuildElementCacheRequest()
+    {
+        var cacheRequest = new CacheRequest
+        {
+            TreeScope = TreeScope.Element,
+            AutomationElementMode = AutomationElementMode.Full,
+        };
+        cacheRequest.Add(AutomationElement.IsOffscreenProperty);
+        cacheRequest.Add(AutomationElement.IsPasswordProperty);
+        cacheRequest.Add(AutomationElement.ControlTypeProperty);
+        cacheRequest.Add(AutomationElement.LocalizedControlTypeProperty);
+        cacheRequest.Add(AutomationElement.NameProperty);
+        return cacheRequest;
+    }
+
     private static void CollectWindowText(
         AutomationElement root,
         StringBuilder sb,
         HashSet<string> seenLines,
         int maxLength,
         ref int visited,
+        Stopwatch sw,
         CancellationToken cancellationToken)
     {
-        // In Electron/Chromium apps (Discord, Slack, Teams, browsers), jump directly to the
-        // <main> landmark when present so navigation/DM sidebars don't exhaust the node or char budget.
-        var mainRegion = FindPrimaryContentRoot(root);
-        if (mainRegion is not null)
-        {
-            CollectText(mainRegion, sb, seenLines, maxLength, depth: 0, ref visited, cancellationToken);
-            if (sb.Length > 0)
-                return;
-        }
-
-        CollectText(root, sb, seenLines, maxLength, depth: 0, ref visited, cancellationToken);
-    }
-
-    private static AutomationElement? FindPrimaryContentRoot(AutomationElement root)
-    {
+        var cacheRequest = BuildElementCacheRequest();
+        AutomationElement cachedRoot;
         try
         {
-            var main = root.FindFirst(
-                TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.LocalizedControlTypeProperty, "main"));
-            if (main is not null && !main.Current.IsOffscreen)
-                return main;
+            cachedRoot = root.GetUpdatedCache(cacheRequest);
         }
         catch
         {
-            // Fall back to full window traversal.
+            return;
         }
 
-        return null;
+        CollectText(cachedRoot, cacheRequest, sb, seenLines, maxLength, depth: 0, ref visited, sw, cancellationToken);
     }
 
     internal static bool ShouldIgnoreLocalizedControlType(string? localizedControlType)
@@ -720,43 +778,68 @@ public sealed class UiAutomationTextSource : IScreenTextSource
 
     private static void CollectText(
         AutomationElement element,
+        CacheRequest cacheRequest,
         StringBuilder sb,
         HashSet<string> seenLines,
         int maxLength,
         int depth,
         ref int visited,
+        Stopwatch sw,
         CancellationToken cancellationToken)
     {
-        if (sb.Length >= maxLength || depth > MaxTreeDepth || visited >= MaxVisitedElements || cancellationToken.IsCancellationRequested)
+        if (sb.Length >= maxLength ||
+            depth > MaxTreeDepth ||
+            visited >= MaxVisitedElements ||
+            sw.ElapsedMilliseconds >= MaxWindowScanMs ||
+            cancellationToken.IsCancellationRequested)
+        {
             return;
+        }
 
         visited++;
 
         try
         {
-            if (element.Current.IsOffscreen || element.Current.IsPassword)
+            if (element.Cached.IsOffscreen || element.Cached.IsPassword)
                 return;
 
-            var controlType = element.Current.ControlType;
+            var controlType = element.Cached.ControlType;
             if (controlType is not null && IgnoredControlTypes.Contains(controlType))
                 return;
 
-            if (ShouldIgnoreLocalizedControlType(element.Current.LocalizedControlType))
-                return;
-
-            ExtractElementText(element, sb, seenLines, maxLength);
-
-            if (sb.Length >= maxLength || depth == MaxTreeDepth || visited >= MaxVisitedElements)
+            if (ShouldIgnoreLocalizedControlType(element.Cached.LocalizedControlType))
                 return;
 
             var walker = TreeWalker.ContentViewWalker;
-            var child = walker.GetFirstChild(element);
-            while (child is not null && sb.Length < maxLength && visited < MaxVisitedElements && !cancellationToken.IsCancellationRequested)
+            AutomationElement? child = null;
+            if (sb.Length < maxLength &&
+                depth < MaxTreeDepth &&
+                visited < MaxVisitedElements &&
+                sw.ElapsedMilliseconds < MaxWindowScanMs)
             {
-                CollectText(child, sb, seenLines, maxLength, depth + 1, ref visited, cancellationToken);
                 try
                 {
-                    child = walker.GetNextSibling(child);
+                    child = walker.GetFirstChild(element, cacheRequest);
+                }
+                catch
+                {
+                    child = null;
+                }
+            }
+
+            bool hasChildren = child is not null;
+            ExtractElementText(element, controlType, hasChildren, sb, seenLines, maxLength);
+
+            while (child is not null &&
+                   sb.Length < maxLength &&
+                   visited < MaxVisitedElements &&
+                   sw.ElapsedMilliseconds < MaxWindowScanMs &&
+                   !cancellationToken.IsCancellationRequested)
+            {
+                CollectText(child, cacheRequest, sb, seenLines, maxLength, depth + 1, ref visited, sw, cancellationToken);
+                try
+                {
+                    child = walker.GetNextSibling(child, cacheRequest);
                 }
                 catch
                 {
@@ -772,6 +855,8 @@ public sealed class UiAutomationTextSource : IScreenTextSource
 
     private static void ExtractElementText(
         AutomationElement element,
+        ControlType? controlType,
+        bool hasChildren,
         StringBuilder sb,
         HashSet<string> seenLines,
         int maxLength)
@@ -779,33 +864,9 @@ public sealed class UiAutomationTextSource : IScreenTextSource
         if (sb.Length >= maxLength)
             return;
 
-        ControlType? controlType;
-        try
-        {
-            if (element.Current.IsPassword)
-                return;
-            controlType = element.Current.ControlType;
-        }
-        catch
-        {
-            return;
-        }
-
-        bool hasChildren = false;
-        try
-        {
-            hasChildren = TreeWalker.ContentViewWalker.GetFirstChild(element) is not null;
-        }
-        catch
-        {
-            // Ignore transient UIA errors.
-        }
-
         // 1. Prefer TextPattern for leaf rich-text controls (e.g. Notepad, Word, editors).
-        //    For Chromium/Electron Document containers that have child elements, skip Document-level
-        //    TextPattern so tree traversal can skip <nav> sidebars instead of dumping top-of-page chrome.
-        bool isContainerDocument = controlType == ControlType.Document && hasChildren;
-        if (!isContainerDocument)
+        //    Skip container Documents that have children so we don't dump top-of-page chrome.
+        if (!hasChildren && (controlType == ControlType.Document || controlType == ControlType.Edit))
         {
             try
             {
@@ -826,8 +887,8 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             }
         }
 
-        // 2. Read ValuePattern for editable controls (skip Hyperlink href URLs that add sidebar noise).
-        if (controlType != ControlType.Hyperlink)
+        // 2. Read ValuePattern for editable controls (Edit / ComboBox).
+        if (controlType == ControlType.Edit || controlType == ControlType.ComboBox)
         {
             try
             {
@@ -844,7 +905,7 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             }
         }
 
-        // 3. Fall back to element Name for leaf controls (skip container Names when children exist,
+        // 3. Fall back to cached element Name for leaf controls (skip container Names when children exist,
         //    since Chromium/Electron concatenate descendant button/reaction chrome into container Names).
         bool skipContainerName = hasChildren && controlType is not null && ContainerControlTypes.Contains(controlType);
         if (!skipContainerName)
@@ -852,7 +913,7 @@ public sealed class UiAutomationTextSource : IScreenTextSource
             try
             {
                 if (sb.Length < maxLength)
-                    AppendLines(element.Current.Name, sb, seenLines, maxLength);
+                    AppendLines(element.Cached.Name, sb, seenLines, maxLength);
             }
             catch
             {

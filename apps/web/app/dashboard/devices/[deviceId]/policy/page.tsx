@@ -52,6 +52,7 @@ const defaultMlSettings: Policy["ml_settings"] = {
   screen_text_analysis_enabled: true,
   scan_mode: "all",
   scan_packages: [],
+  excluded_packages: [],
   scan_interval_seconds: 5,
   max_text_length: 2000,
   pause_on_low_battery: true,
@@ -138,6 +139,7 @@ export default function PolicyPage() {
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
 
   const [packageName, setPackageName] = useState("");
+  const [excludedAppInput, setExcludedAppInput] = useState("");
   const [overrideHost, setOverrideHost] = useState("");
   const [knownApps, setKnownApps] = useState<UsageAppAggregate[]>([]);
 
@@ -308,6 +310,25 @@ export default function PolicyPage() {
     setSavedMessage("");
   }
 
+  function addExcludedApp(target: string) {
+    const trimmed = target.trim();
+    if (!trimmed) return;
+    const current = mlSettings.excluded_packages || [];
+    if (current.some((item) => item.toLowerCase() === trimmed.toLowerCase())) {
+      setExcludedAppInput("");
+      return;
+    }
+    updateMlSettings({ excluded_packages: [...current, trimmed] });
+    setExcludedAppInput("");
+  }
+
+  function removeExcludedApp(target: string) {
+    const current = mlSettings.excluded_packages || [];
+    updateMlSettings({
+      excluded_packages: current.filter((item) => item.toLowerCase() !== target.toLowerCase()),
+    });
+  }
+
   function updateMlSettings(patch: Partial<Policy["ml_settings"]>) {
     setMlSettings((prev) => ({ ...prev, ...patch }));
     setSavedMessage("");
@@ -454,6 +475,18 @@ export default function PolicyPage() {
         subtitle: app.process_name,
       })),
     [availableKnownApps]
+  );
+  const excludedPackages = mlSettings.excluded_packages || [];
+  const availableExcludedAppOptions = useMemo(
+    () =>
+      knownAppEntries
+        .filter((app) => !excludedPackages.some((ex) => ex.toLowerCase() === app.process_name.toLowerCase()))
+        .map((app) => ({
+          value: app.process_name,
+          label: app.label,
+          subtitle: app.process_name,
+        })),
+    [knownAppEntries, excludedPackages]
   );
   const appRulesList = rules.filter((r) => r.type === "app");
   const deviceWebRules: SharedWebRule[] = useMemo(
@@ -997,6 +1030,87 @@ export default function PolicyPage() {
               </div>
             )}
 
+            <div
+              style={{
+                border: "1px solid var(--border)",
+                borderRadius: "0.5rem",
+                padding: "0.75rem 0.9rem",
+                background: "var(--bg)",
+              }}
+            >
+              <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>Excluded apps (skip text scanning)</div>
+              <p style={{ color: "var(--muted)", fontSize: "0.82rem", margin: "0.2rem 0 0.65rem" }}>
+                Skip on-device text scanning in specific apps (such as IDEs or heavy browsers) while keeping usage
+                tracking, web filtering, and app blocking active.
+              </p>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addExcludedApp(excludedAppInput);
+                }}
+                style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center", marginBottom: "0.6rem" }}
+              >
+                <AppCombobox
+                  value={excludedAppInput}
+                  onChange={setExcludedAppInput}
+                  onSelectOption={(opt) => addExcludedApp(opt.value)}
+                  options={availableExcludedAppOptions}
+                  actionLabel="Exclude"
+                  placeholder="Pick a recent app or type e.g. helix, code, chrome"
+                  style={{ minWidth: 220 }}
+                />
+                <button type="submit" className="secondary">
+                  <Plus size={15} />
+                  Exclude app
+                </button>
+              </form>
+
+              {excludedPackages.length === 0 ? (
+                <p style={{ color: "var(--muted)", fontSize: "0.82rem", margin: 0 }}>
+                  No apps excluded from text scanning.
+                </p>
+              ) : (
+                <ul className="list" style={{ marginBottom: 0 }}>
+                  {excludedPackages.map((pkg) => {
+                    const knownApp = knownAppEntries.find(
+                      (a) => a.process_name.toLowerCase() === pkg.toLowerCase()
+                    );
+                    const display = knownApp
+                      ? {
+                          label: knownApp.label,
+                          technical:
+                            knownApp.process_name.toLowerCase() !== knownApp.label.toLowerCase()
+                              ? knownApp.process_name
+                              : undefined,
+                        }
+                      : formatFriendlyAppTarget(pkg);
+                    return (
+                      <li key={pkg}>
+                        <span>
+                          <strong>{display.label}</strong>
+                          {display.technical && (
+                            <span style={{ color: "var(--muted)", fontSize: "0.8rem", marginLeft: "0.35rem" }}>
+                              ({display.technical})
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeExcludedApp(pkg)}
+                          className="danger"
+                          style={{ padding: "0.3rem 0.6rem", fontSize: "0.82rem" }}
+                        >
+                          <X size={14} />
+                          Remove
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+
             <details
               style={{
                 border: "1px solid var(--border)",
@@ -1009,7 +1123,8 @@ export default function PolicyPage() {
                 {showLlmControls ? "Sensitivity, Battery & AI Settings" : "Sensitivity & Battery Settings"}{" "}
                 <span style={{ fontWeight: 400, color: "var(--muted)", marginLeft: "0.35rem" }}>
                   (Sensitivity {Math.round(mlSettings.risk_threshold * 100)}% ·{" "}
-                  {mlSettings.scan_mode === "selected" ? "Selected apps" : "All apps"})
+                  {mlSettings.scan_mode === "selected" ? "Selected apps" : "All apps"}
+                  {excludedPackages.length > 0 ? ` · ${excludedPackages.length} excluded` : ""})
                 </span>
               </summary>
 

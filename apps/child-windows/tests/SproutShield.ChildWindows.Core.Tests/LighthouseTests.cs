@@ -44,6 +44,54 @@ public class LighthouseTests
     }
 
     [Fact]
+    public void Policy_ShouldScanSource_Respects_ExcludedPackages()
+    {
+        var policy = new Policy
+        {
+            MlSettings = new MlSettings
+            {
+                ScreenTextAnalysisEnabled = true,
+                ScanMode = "all",
+                ExcludedPackages = new List<string> { "helix", "Code.exe", "chrome" }
+            }
+        };
+
+        Assert.False(policy.ShouldScanSource("helix"));
+        Assert.False(policy.ShouldScanSource("HELIX.exe"));
+        Assert.False(policy.ShouldScanSource("code"));
+        Assert.False(policy.ShouldScanSource("chrome"));
+        Assert.True(policy.ShouldScanSource("discord"));
+
+        // Exclusions also win over ScanPackages when ScanMode is "selected".
+        policy.MlSettings.ScanMode = "selected";
+        policy.MlSettings.ScanPackages = new List<string> { "chrome", "discord" };
+        Assert.False(policy.ShouldScanSource("chrome"));
+        Assert.True(policy.ShouldScanSource("discord"));
+        Assert.True(policy.ShouldScanSource("discord.exe"));
+    }
+
+    [Fact]
+    public void UiAutomationTextSource_SlowProcessBackoff_Expires_After_Cooldown()
+    {
+        var source = new UiAutomationTextSource();
+        var t0 = new DateTimeOffset(2026, 12, 17, 21, 0, 0, TimeSpan.Zero);
+
+        Assert.False(source.IsProcessInBackoff("helix", t0));
+
+        // Fast scan (< 350ms) does not trigger backoff.
+        source.RecordScanDuration("helix", TimeSpan.FromMilliseconds(120), t0);
+        Assert.False(source.IsProcessInBackoff("helix", t0.AddSeconds(5)));
+
+        // Slow scan (>= 350ms) backs off for 60s.
+        source.RecordScanDuration("helix", TimeSpan.FromMilliseconds(400), t0);
+        Assert.True(source.IsProcessInBackoff("HELIX", t0.AddSeconds(30)));
+        Assert.False(source.IsProcessInBackoff("discord", t0.AddSeconds(30)));
+
+        // Expires after 60s.
+        Assert.False(source.IsProcessInBackoff("helix", t0.AddSeconds(60)));
+    }
+
+    [Fact]
     public void RollingTextWindow_Combines_MultiTurn_Messages_Without_Duplicating_Overlap()
     {
         var window = new RollingTextWindow(maxEntriesPerSource: 10);

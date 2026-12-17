@@ -26,6 +26,9 @@ public sealed class MlSettings
     [JsonPropertyName("scan_packages")]
     public List<string> ScanPackages { get; set; } = new();
 
+    [JsonPropertyName("excluded_packages")]
+    public List<string> ExcludedPackages { get; set; } = new();
+
     [JsonPropertyName("scan_interval_seconds")]
     public int ScanIntervalSeconds { get; set; } = 5;
 

@@ -157,4 +157,34 @@ class PolicyTest {
         val policy = response.toPolicy()
         assertEquals("192.168.1.10", policy.webFiltering.localDnsServer)
     }
+
+    @Test
+    fun `excluded_packages skips scanning in all and selected modes including aliases`() {
+        val responseAll = PolicyResponse(
+            version = 6,
+            mlSettings = com.sproutshield.child.data.remote.model.MlSettingsDto(
+                screenTextAnalysisEnabled = true,
+                scanMode = "all",
+                excludedPackages = listOf("  chrome  ", "com.example.ide")
+            )
+        )
+        val policyAll = responseAll.toPolicy()
+        assertEquals(setOf("chrome", "com.example.ide"), policyAll.mlSettings.excludedPackages)
+        assertEquals(false, policyAll.shouldScanPackage("com.android.chrome"))
+        assertEquals(false, policyAll.shouldScanPackage("com.example.ide"))
+        assertTrue(policyAll.shouldScanPackage("com.discord"))
+
+        val responseSelected = PolicyResponse(
+            version = 6,
+            mlSettings = com.sproutshield.child.data.remote.model.MlSettingsDto(
+                screenTextAnalysisEnabled = true,
+                scanMode = "selected",
+                scanPackages = listOf("com.android.chrome", "discord"),
+                excludedPackages = listOf("chrome")
+            )
+        )
+        val policySelected = responseSelected.toPolicy()
+        assertEquals(false, policySelected.shouldScanPackage("com.android.chrome"))
+        assertTrue(policySelected.shouldScanPackage("com.discord"))
+    }
 }

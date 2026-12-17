@@ -101,8 +101,13 @@ data class Policy(
     /** True if screen-text analysis is enabled for the given package. */
     fun shouldScanPackage(packageName: String): Boolean {
         if (!mlSettings.screenTextAnalysisEnabled) return false
+        if (mlSettings.excludedPackages.any { com.sproutshield.child.service.AppTargetMatcher.matches(it, packageName) }) {
+            return false
+        }
         return when (mlSettings.scanMode) {
-            "selected" -> packageName in mlSettings.scanPackages
+            "selected" -> mlSettings.scanPackages.any {
+                com.sproutshield.child.service.AppTargetMatcher.matches(it, packageName)
+            }
             else -> true
         }
     }
@@ -204,6 +209,7 @@ data class MlSettings(
     val screenTextAnalysisEnabled: Boolean = true,
     val scanMode: String = "all", // "all" or "selected"
     val scanPackages: Set<String> = emptySet(),
+    val excludedPackages: Set<String> = emptySet(),
     val scanIntervalSeconds: Int = 5,
     val maxTextLength: Int = 2000,
     val pauseOnLowBattery: Boolean = true,
@@ -354,7 +360,8 @@ fun PolicyResponse.toPolicy(): Policy {
         MlSettings(
             screenTextAnalysisEnabled = dto.screenTextAnalysisEnabled ?: true,
             scanMode = dto.scanMode?.lowercase() ?: "all",
-            scanPackages = dto.scanPackages?.toSet() ?: emptySet(),
+            scanPackages = dto.scanPackages?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet(),
+            excludedPackages = dto.excludedPackages?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet(),
             scanIntervalSeconds = (dto.scanIntervalSeconds ?: 5).coerceAtLeast(1),
             maxTextLength = (dto.maxTextLength ?: 2000).coerceAtLeast(100),
             pauseOnLowBattery = dto.pauseOnLowBattery ?: true,
@@ -510,6 +517,7 @@ private fun parseMlSettings(rules: List<PolicyRuleDto>?): MlSettings {
         screenTextAnalysisEnabled = details.bool("screen_text_analysis_enabled", true),
         scanMode = details.string("scan_mode", "all").lowercase(),
         scanPackages = details.stringSet("scan_packages"),
+        excludedPackages = details.stringSet("excluded_packages"),
         scanIntervalSeconds = details.int("scan_interval_seconds", 5),
         maxTextLength = details.int("max_text_length", 2000),
         pauseOnLowBattery = details.bool("pause_on_low_battery", true),
